@@ -1,0 +1,45 @@
+<?xml version="1.0" ?>
+<xmeml version="5">
+  <sequence id="Sequence1">
+    <name>00_FAIR_USE_REVIEW_TIMELINE</name>
+    <duration>1800</duration>
+    <rate>
+      <timebase>30</timebase>
+      <ntsc>FALSE</ntsc>
+    </rate>
+    <media>
+      <video>
+        <format>
+          <samplecharacteristics>
+            <width>1920</width>
+            <height>1080</height>
+          </samplecharacteristics>
+        </format>
+        <track>
+          <enabled>TRUE</enabled>
+        </track>
+        <track>
+          <enabled>TRUE</enabled>
+          <generatoritem id="TrailerPlaceholder">
+            <name>TRAILER_PLACEHOLDER_BOX</name>
+            <duration>300</duration>
+            <start>0</start>
+            <end>300</end>
+            <effect>
+              <name>Basic Motion</name>
+              <effectid>basic</effectid>
+              <parameter>
+                <parameterid>scale</parameterid>
+                <name>Scale</name>
+                <value>75</value>
+              </parameter>
+            </effect>
+          </generatoritem>
+        </track>
+        <track>
+          <enabled>TRUE</enabled>
+        </track>
+      </video>
+    </media>
+  </sequence>
+</xmeml>
