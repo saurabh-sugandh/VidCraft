@@ -10,11 +10,17 @@ import textwrap
 import requests
 import os
 import re
-import bisect
+import hashlib
 import numpy as np
 import edge_tts
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+# MoviePy 1.0.3 resizes with Image.ANTIALIAS, which Pillow 10 removed. Without
+# this, every video that needs resizing raises and the shot falls back to a still.
+if not hasattr(Image, "ANTIALIAS"):
+    Image.ANTIALIAS = Image.LANCZOS
+
 from moviepy.editor import (
     AudioFileClip, concatenate_videoclips, VideoFileClip, ImageClip
 )
@@ -1316,6 +1322,8 @@ WIKI_THUMB      = "https://en.wikipedia.org/api/rest_v1/page/summary/{}"
 OPENVERSE_BASE  = "https://api.openverse.org/v1/images/"
 PEXELS_IMAGE_BASE = "https://api.pexels.com/v1/search"
 PEXELS_VIDEO_BASE = "https://api.pexels.com/videos/search"
+IMGFLIP_GIFS      = "https://api.imgflip.com/get_memes?type=gif"
+IMGFLIP_MEDIA     = "https://i.imgflip.com/"
 PROGRESS_FILE   = os.path.join(tempfile.gettempdir(), "sa_video_progress.json")
 
 # Temp directory structure
@@ -1325,6 +1333,7 @@ KEYFRAME_DIR      = os.path.join(TMP_ROOT, "sudovid_keyframes")
 PEXELS_CACHE_DIR  = os.path.join(TMP_ROOT, "sudovid_pexels_cache")
 IMAGES_CACHE_DIR  = os.path.join(TMP_ROOT, "sudovid_images_cache")  # wiki/openverse stills
 CARDS_DIR         = os.path.join(TMP_ROOT, "sudovid_cards")          # generated card PNGs
+MEME_CACHE_DIR    = os.path.join(TMP_ROOT, "sudovid_memes")          # meme templates + captioned MP4s
 
 # Written by assembly worker; read by project-file generators
 MANIFEST_FILE     = os.path.join(TMP_ROOT, "sudovid_clip_manifest.json")
@@ -1629,72 +1638,84 @@ Be specific and actionable — these descriptions feed directly into shot list p
 # PEXELS API  — Images + Videos (unified key)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _pexels_image_url(query: str, pexels_key: str, orientation="landscape") -> str | None:
-    """Fetch highest-quality Pexels image URL for query."""
+def _pexels_image_url(query: str, pexels_key: str, orientation="landscape",
+                      used_urls: set | None = None) -> str | None:
+    """
+    Return the first unused Pexels image URL for query that is at least 800px
+    wide and matches the requested orientation, or None.
+    """
     if not pexels_key:
         return None
+    used = used_urls or set()
     try:
         r = requests.get(
             PEXELS_IMAGE_BASE,
             headers={"Authorization": pexels_key},
-            params={"query": query, "per_page": 5, "orientation": orientation},
+            params={"query": query, "per_page": 10, "orientation": orientation},
             timeout=12,
         ).json()
-        photos = r.get("photos", [])
-        if not photos:
-            return None
-        # Prefer 'original', fall back to 'large2x', then 'large'
-        p = photos[0]["src"]
-        return p.get("original") or p.get("large2x") or p.get("large")
+        for photo in r.get("photos", []):
+            w, h = photo.get("width", 0), photo.get("height", 0)
+            if w < 800:
+                continue
+            if (orientation == "portrait" and h <= w) or \
+               (orientation == "landscape" and w <= h):
+                continue
+            sizes = photo.get("src", {})
+            urls  = [sizes[k] for k in ("large2x", "large", "original") if sizes.get(k)]
+            # A photo already used under any of its sizes is the same picture
+            if urls and not used.intersection(urls):
+                return urls[0]
     except Exception:
-        return None
+        pass
+    return None
 
 
 def _pexels_video_download(query: str, pexels_key: str,
-                            out_dir: str, orientation="landscape") -> str | None:
+                            out_dir: str, orientation="landscape",
+                            used_urls: set | None = None) -> str | None:
     """
-    Search Pexels Videos API, download highest-quality MP4 to out_dir.
-    Returns local path or None.
-    Caches by query slug to avoid re-downloading.
+    Search Pexels Videos API and download the first result not already in
+    used_urls, at the highest MP4 quality. Returns local path or None.
+    Downloads are cached per file URL.
     """
     if not pexels_key:
         return None
-
-    safe_q = re.sub(r"[^a-z0-9]", "_", query.lower())[:60]
-    cached = os.path.join(out_dir, f"pexels_{safe_q}.mp4")
-    if os.path.exists(cached) and os.path.getsize(cached) > 100_000:
-        return cached
+    used   = used_urls if used_urls is not None else set()
+    safe_q = re.sub(r"[^a-z0-9]", "_", query.lower())[:40]
 
     try:
         r = requests.get(
             PEXELS_VIDEO_BASE,
             headers={"Authorization": pexels_key},
-            params={"query": query, "per_page": 5, "orientation": orientation},
+            params={"query": query, "per_page": 10, "orientation": orientation},
             timeout=15,
         ).json()
-        videos = r.get("videos", [])
-        if not videos:
-            return None
 
-        # Pick best quality: sort video_files by width descending
-        video_files = videos[0].get("video_files", [])
-        video_files_sorted = sorted(
-            [vf for vf in video_files if vf.get("file_type") == "video/mp4"],
-            key=lambda x: x.get("width", 0),
-            reverse=True,
-        )
-        if not video_files_sorted:
-            return None
+        for video in r.get("videos", []):
+            # Pick best quality: sort video_files by width descending
+            files = sorted(
+                [vf for vf in video.get("video_files", [])
+                 if vf.get("file_type") == "video/mp4"],
+                key=lambda x: x.get("width") or 0,
+                reverse=True,
+            )
+            if not files or files[0]["link"] in used:
+                continue
 
-        download_url = video_files_sorted[0]["link"]
-        resp = requests.get(download_url, stream=True, timeout=60)
-        resp.raise_for_status()
-        with open(cached, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1 << 19):
-                f.write(chunk)
+            url    = files[0]["link"]
+            digest = hashlib.md5(url.encode()).hexdigest()[:8]
+            cached = os.path.join(out_dir, f"pexels_{orientation}_{safe_q}_{digest}.mp4")
+            if not (os.path.exists(cached) and os.path.getsize(cached) > 100_000):
+                resp = requests.get(url, stream=True, timeout=60)
+                resp.raise_for_status()
+                with open(cached, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1 << 19):
+                        f.write(chunk)
 
-        if os.path.getsize(cached) > 100_000:
-            return cached
+            if os.path.getsize(cached) > 100_000:
+                used.add(url)
+                return cached
     except Exception:
         pass
     return None
@@ -1908,7 +1929,10 @@ def _font(size, bold=False):
             return ImageFont.truetype(p, size)
         except Exception:
             pass
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:   # Pillow older than 10.1
+        return ImageFont.load_default()
 
 
 def _mono_font(size):
@@ -2021,50 +2045,175 @@ def _wiki_image_multi(queries: list[str]) -> str | None:
 
 def _loop_video_clip(video_path: str, target_duration: float, cw: int, ch: int):
     """
-    Load a user-uploaded video, resize to canvas, loop it to fill target_duration.
+    Load a video, resize to canvas, loop it to fill target_duration.
     Returns a MoviePy VideoClip.
+
+    The returned clip reads lazily from the source VideoFileClip, so the source
+    cannot be closed here. Its FFmpeg process is stopped instead (MoviePy
+    restarts it on the next frame request) and the source is kept on
+    clip.source_clip so the caller can close it after rendering.
     """
-    vc = VideoFileClip(video_path)
+    # Source audio is always replaced by the voiceover, so don't open it
+    source = VideoFileClip(video_path, audio=False)
+    try:
+        if source.duration <= 0:
+            raise ValueError("Video has zero duration")
 
-    # Resize to canvas
-    if vc.w != cw or vc.h != ch:
-        src_ratio = vc.w / vc.h
-        tgt_ratio = cw / ch
-        both_l = src_ratio >= 1.0 and tgt_ratio >= 1.0
-        both_p = src_ratio <  1.0 and tgt_ratio <  1.0
-        if both_l or both_p:
-            scale = max(cw / vc.w, ch / vc.h)
-            vc = vc.resize(scale).crop(x_center=vc.w * scale / 2,
-                                       y_center=vc.h * scale / 2,
-                                       width=cw, height=ch)
-        else:
-            scale = min(cw / vc.w, ch / vc.h)
-            vc = vc.resize(scale)
-            # Pad with blurred background
-            frame0 = Image.fromarray(vc.get_frame(0).astype(np.uint8))
-            bg_arr = _fit_to_canvas(frame0, cw, ch)
-            bg_clip = ImageClip(bg_arr, duration=target_duration)
-            from moviepy.editor import CompositeVideoClip
-            ox = (cw - vc.w) // 2
-            oy = (ch - vc.h) // 2
-            vc = CompositeVideoClip(
-                [bg_clip, vc.set_position((ox, oy))],
-                size=(cw, ch)
-            ).set_duration(min(vc.duration, target_duration))
+        vc = source
 
-    clip_dur = vc.duration
-    if clip_dur <= 0:
-        vc.close()
-        raise ValueError("Video has zero duration")
+        # Resize to canvas
+        if vc.w != cw or vc.h != ch:
+            src_ratio = vc.w / vc.h
+            tgt_ratio = cw / ch
+            both_l = src_ratio >= 1.0 and tgt_ratio >= 1.0
+            both_p = src_ratio <  1.0 and tgt_ratio <  1.0
+            if both_l or both_p:
+                scale = max(cw / vc.w, ch / vc.h)
+                # Round up and clamp so the crop is always exactly cw x ch
+                nw = max(cw, math.ceil(vc.w * scale))
+                nh = max(ch, math.ceil(vc.h * scale))
+                vc = vc.resize(newsize=(nw, nh)).crop(
+                    x_center=nw / 2, y_center=nh / 2, width=cw, height=ch)
+            else:
+                scale = min(cw / vc.w, ch / vc.h)
+                vc = vc.resize(scale)
+                # Pad with blurred background
+                frame0 = Image.fromarray(source.get_frame(0).astype(np.uint8))
+                bg_arr = _fit_to_canvas(frame0, cw, ch)
+                bg_clip = ImageClip(bg_arr, duration=target_duration)
+                from moviepy.editor import CompositeVideoClip
+                ox = (cw - vc.w) // 2
+                oy = (ch - vc.h) // 2
+                vc = CompositeVideoClip(
+                    [bg_clip, vc.set_position((ox, oy))],
+                    size=(cw, ch)
+                ).set_duration(min(vc.duration, target_duration))
 
-    if clip_dur >= target_duration:
-        return vc.subclip(0, target_duration)
+        if vc.duration < target_duration:
+            # Loop: tile the clip until we exceed target_duration
+            loops_needed = math.ceil(target_duration / vc.duration)
+            vc = concatenate_videoclips([vc] * loops_needed, method="compose")
 
-    # Loop: tile the clip until we exceed target_duration
-    loops_needed = math.ceil(target_duration / clip_dur)
-    from moviepy.editor import concatenate_videoclips
-    looped = concatenate_videoclips([vc] * loops_needed, method="compose")
-    return looped.subclip(0, target_duration)
+        clip = vc.subclip(0, target_duration)
+    except Exception:
+        source.close()
+        raise
+
+    clip.source_clip = source
+    _suspend_reader(source)
+    return clip
+
+
+def _suspend_reader(source) -> None:
+    """Stop a VideoFileClip's FFmpeg process; it restarts on the next get_frame."""
+    if source is not None and source.reader:
+        source.reader.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MEME GIFS  (Imgflip free template list; captions are drawn here)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_meme_templates_cache: list[dict] = []
+
+
+def _meme_limit(is_shorts: bool) -> int:
+    return 1 if is_shorts else 2
+
+
+def _meme_templates() -> list[dict]:
+    """Popular animated templates (MP4 files). Empty list if unavailable."""
+    if not _meme_templates_cache:
+        try:
+            data = requests.get(IMGFLIP_GIFS, timeout=12).json()
+            _meme_templates_cache.extend(
+                m for m in data["data"]["memes"]
+                if str(m.get("url", "")).startswith(IMGFLIP_MEDIA)
+                and m["url"].endswith(".mp4")
+            )
+        except Exception:
+            pass
+    return _meme_templates_cache
+
+
+def _meme_frame(frame: np.ndarray, background: np.ndarray, caption: str,
+                cw: int, ch: int) -> np.ndarray:
+    """
+    Centre a small template frame on a blurred background and write the caption
+    above it. Templates are only a few hundred pixels wide, so they are not
+    stretched to full screen.
+    """
+    img    = Image.fromarray(background.copy())
+    meme   = Image.fromarray(frame.astype(np.uint8))
+    box_w  = int(cw * (0.94 if ch > cw else 0.65))
+    box_h  = int(ch * 0.64)
+    scale  = min(box_w / meme.width, box_h / meme.height)
+    meme   = meme.resize((int(meme.width * scale), int(meme.height * scale)),
+                         Image.LANCZOS)
+    top    = int(ch * 0.58 - meme.height / 2)
+    img.paste(meme, ((cw - meme.width) // 2, top))
+
+    if caption:
+        draw   = ImageDraw.Draw(img)
+        size   = max(28, min(cw, ch) // 14)
+        font   = _font(size, bold=True)
+        width  = max(12, int(cw * 0.9 / (size * 0.6)))
+        text   = "\n".join(textwrap.wrap(caption, width=width)[:3])
+        draw.multiline_text(
+            (cw // 2, top - int(size * 0.6)), text, font=font, anchor="md",
+            align="center", fill=(255, 255, 255),
+            stroke_width=max(2, size // 14), stroke_fill=(0, 0, 0))
+    return np.array(img)
+
+
+def _meme_video(name: str, caption: str, cw: int, ch: int) -> str | None:
+    """
+    Build a canvas-sized MP4 of the named template with the caption burned in.
+    Returns its path, or None. Being an ordinary video file, it loops and
+    exports to the editing project like any other clip.
+    """
+    wanted   = (name or "").strip().lower()
+    template = next((m for m in _meme_templates()
+                     if m["name"].strip().lower() == wanted), None)
+    if not template:
+        return None
+
+    os.makedirs(MEME_CACHE_DIR, exist_ok=True)
+    key = hashlib.md5(f"{template['id']}|{caption}|{cw}x{ch}".encode()).hexdigest()[:12]
+    out = os.path.join(MEME_CACHE_DIR, f"meme_{key}.mp4")
+    if os.path.exists(out):
+        return out
+
+    raw    = os.path.join(MEME_CACHE_DIR, f"template_{template['id']}.mp4")
+    part   = os.path.join(MEME_CACHE_DIR, f"part_{key}.mp4")
+    source = None
+    try:
+        if not os.path.exists(raw):
+            resp = requests.get(template["url"], timeout=30)
+            resp.raise_for_status()
+            with open(raw, "wb") as f:
+                f.write(resp.content)
+
+        source     = VideoFileClip(raw, audio=False)
+        first      = Image.fromarray(source.get_frame(0).astype(np.uint8))
+        cover      = max(cw / first.width, ch / first.height)
+        bg         = first.resize((math.ceil(first.width * cover),
+                                   math.ceil(first.height * cover)), Image.BILINEAR)
+        x0, y0     = (bg.width - cw) // 2, (bg.height - ch) // 2
+        bg         = bg.crop((x0, y0, x0 + cw, y0 + ch)).filter(ImageFilter.GaussianBlur(30))
+        background = (np.array(bg) * 0.35).astype(np.uint8)
+
+        source.fl_image(
+            lambda f: _meme_frame(f, background, caption, cw, ch)
+        ).write_videofile(part, fps=FPS, codec="libx264", audio=False,
+                          preset="ultrafast", threads=2, logger=None)
+        os.replace(part, out)
+        return out
+    except Exception:
+        return None
+    finally:
+        if source is not None:
+            source.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2118,49 +2267,70 @@ def _base_card(accent, cw, ch):
     return img, draw
 
 
+def _fit_text(draw, text, size, cw, bold=False):
+    """
+    Wrap text to the card width, shrinking the font if a long word still does
+    not fit. Returns (wrapped_text, font).
+    """
+    max_w = int(cw * 0.88)
+    while True:
+        font    = _font(size, bold=bold)
+        average = max(1.0, draw.textlength("abcdefghij klmno", font=font) / 16)
+        wrapped = "\n".join(textwrap.wrap(str(text), width=max(8, int(max_w / average)),
+                                          break_long_words=False))
+        box = draw.multiline_textbbox((0, 0), wrapped, font=font, align="center")
+        if box[2] - box[0] <= max_w or size <= 18:
+            return wrapped, font
+        size = int(size * 0.9)
+
+
 def make_text_card(line1, line2="", label="", mode=MODE_FILM, cw=1280, ch=720):
     accent = _accent_for_mode(mode)
     img, draw = _base_card(accent, cw, ch)
     cy = ch // 2
-    scale = ch / 720
+    scale = min(cw, ch) / 720    # by the short side, so Shorts text fits
     if label:
         draw.text((cw // 2, cy - int(100 * scale)), label.upper(),
                   font=_font(max(16, int(22 * scale))), fill=accent, anchor="mm")
-    wrapped = "\n".join(textwrap.wrap(line1, width=max(20, int(34 * (cw / 1280)))))
+    wrapped, font = _fit_text(draw, line1, max(28, int(58 * scale)), cw, bold=True)
     draw.text((cw // 2, cy - (int(30 * scale) if line2 else 0)), wrapped,
-              font=_font(max(28, int(58 * scale)), bold=True),
-              fill=_TEXT_HI, anchor="mm", align="center")
+              font=font, fill=_TEXT_HI, anchor="mm", align="center")
     if line2:
-        draw.text((cw // 2, cy + int(70 * scale)), line2,
-                  font=_font(max(18, int(34 * scale))), fill=_TEXT_LO, anchor="mm")
+        # Sit below the headline however many lines it wrapped to
+        bottom = draw.multiline_textbbox(
+            (cw // 2, cy - int(30 * scale)), wrapped, font=font,
+            anchor="mm", align="center")[3]
+        sub, sub_font = _fit_text(draw, line2, max(18, int(34 * scale)), cw)
+        draw.text((cw // 2, max(cy + int(70 * scale), bottom + int(40 * scale))), sub,
+                  font=sub_font, fill=_TEXT_LO, anchor="ma", align="center")
     return np.array(img)
 
 
 def make_chapter_card(chapter_num, title, mode=MODE_FILM, cw=1280, ch=720):
     accent = _accent_for_mode(mode)
     img, draw = _base_card(accent, cw, ch)
-    scale = ch / 720
+    scale = min(cw, ch) / 720
     draw.text((cw - int(60 * scale), ch - int(40 * scale)), f"#{chapter_num}",
               font=_font(max(48, int(96 * scale)), bold=True),
               fill=(*accent, 30), anchor="rb")
     draw.text((cw // 2, ch // 2 - int(40 * scale)), f"PART {chapter_num}",
               font=_font(max(14, int(24 * scale))), fill=accent, anchor="mm")
-    wrapped = "\n".join(textwrap.wrap(title, width=max(20, int(36 * (cw / 1280)))))
-    draw.text((cw // 2, ch // 2 + int(30 * scale)), wrapped,
-              font=_font(max(26, int(52 * scale)), bold=True),
-              fill=_TEXT_HI, anchor="mm", align="center")
+    wrapped, font = _fit_text(draw, title, max(26, int(52 * scale)), cw, bold=True)
+    draw.text((cw // 2, ch // 2), wrapped,
+              font=font, fill=_TEXT_HI, anchor="ma", align="center")
     return np.array(img)
 
 
 def make_stat_card(stat, description, mode=MODE_TECH, cw=1280, ch=720):
     accent = _accent_for_mode(mode)
     img, draw = _base_card(accent, cw, ch)
-    scale = ch / 720
-    draw.text((cw // 2, ch // 2 - int(60 * scale)), stat,
-              font=_font(max(48, int(110 * scale)), bold=True),
-              fill=_TEXT_HI, anchor="mm")
-    draw.text((cw // 2, ch // 2 + int(70 * scale)), description,
-              font=_font(max(18, int(36 * scale))), fill=_TEXT_LO, anchor="mm")
+    scale = min(cw, ch) / 720
+    big, big_font = _fit_text(draw, stat, max(48, int(110 * scale)), cw, bold=True)
+    draw.text((cw // 2, ch // 2 - int(20 * scale)), big,
+              font=big_font, fill=_TEXT_HI, anchor="md", align="center")
+    sub, sub_font = _fit_text(draw, description, max(18, int(36 * scale)), cw)
+    draw.text((cw // 2, ch // 2 + int(40 * scale)), sub,
+              font=sub_font, fill=_TEXT_LO, anchor="ma", align="center")
     return np.array(img)
 
 
@@ -2246,6 +2416,23 @@ def _media_analysis_block(media_analysis: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _visual_rules(is_shorts: bool) -> str:
+    """Visual-first rules shared by all three shot list prompts."""
+    cap = ("AT MOST 1 in total (0 is best)" if is_shorts
+           else "AT MOST 2 in total across the whole video (1 is better)")
+    return f"""VISUAL PRIORITY (strict):
+- Show, don't write. Use, in order: user_upload_video / user_upload_image when a file
+  fits, then pexels_video / pexels_image, then wiki_image for a named real thing.
+- pexels_query: 3-6 words naming a filmable scene or object, e.g.
+  "engineer typing at server rack" or "rain on city street night". NEVER abstract
+  words such as innovation, disruption, synergy, future, impact, strategy, concept.
+- Every pexels_video / pexels_image segment needs its own, different pexels_query.
+- wiki_title: exact Wikipedia article title when type is wiki_image.
+- note: 3-6 words describing what is on screen (used to retry a failed search).
+- HARD LIMIT: text_card, stat_card, code_card and chapter_card segments combined:
+  {cap}. Never put two of them next to each other."""
+
+
 def _shot_prompt_film(topic, source_type, matrix, character_names,
                       script_outline, script_text, is_shorts,
                       media_analysis):
@@ -2270,7 +2457,12 @@ Visual types for Shorts:
   "user_upload_image"  — user-provided image (HIGHEST PRIORITY if filename matches)
   "tmdb_poster"        — official film poster
   "tmdb_backdrop"      — cinematic scene still
-  "text_card"          — punchy one-liner (max 1 total)
+  "pexels_video"       — Pexels cinematic B-roll video
+  "pexels_image"       — Pexels still image
+  "wiki_image"         — Wikipedia image for a named person, place or thing
+  "text_card"          — punchy one-liner (only if no visual can carry it)
+
+{_visual_rules(True)}
 
 Return ONLY a valid JSON array. Schema per item:
 {{
@@ -2308,9 +2500,12 @@ Produce 8-20 segments (15-35s each). Visual types:
   "tmdb_cast"          — cast headshot (names from KNOWN CAST only)
   "pexels_video"       — Pexels cinematic B-roll video (specific query)
   "pexels_image"       — Pexels still image (specific query)
+  "wiki_image"         — Wikipedia image for a named person, place or thing
   "text_card"          — styled text graphic
   "stat_card"          — big-number card
-  "chapter_card"       — act transition (max 3 total)
+  "chapter_card"       — act transition
+
+{_visual_rules(False)}
 
 Return ONLY a valid JSON array. Schema per item:
 {{
@@ -2322,8 +2517,7 @@ Return ONLY a valid JSON array. Schema per item:
 }}
 Rules:
 - upload_filename: exact filename from USER UPLOADED MEDIA list, or "".
-- pexels_query: 4-6 words SPECIFIC to this film's world (not genre labels).
-- Mix: at least 2 text/stat cards, 1 chapter_card.
+- pexels_query: 3-6 words SPECIFIC to this film's world (not genre labels).
 - Sum ≈ word_count / 130 * 60 seconds.
 """
 
@@ -2343,7 +2537,9 @@ SCRIPT: {script_text}
 
 Produce 3-6 segments, 5-12 seconds each.
 Types: "user_upload_video", "user_upload_image", "pexels_video", "pexels_image",
-       "text_card", "stat_card" (max 1 each of text/stat).
+       "wiki_image", "text_card", "stat_card".
+
+{_visual_rules(True)}
 
 Return ONLY a valid JSON array. Schema:
 {{
@@ -2355,7 +2551,7 @@ Return ONLY a valid JSON array. Schema:
   "chapter_num": 0, "chapter_title": "",
   "wiki_title": "", "code_snippet": "", "code_language": "", "note": ""
 }}
-Rules: upload_filename = exact filename or "". pexels_query 4-6 specific words. Sum 30-58s.
+Rules: upload_filename = exact filename or "". pexels_query 3-6 concrete words. Sum 30-58s.
 """
     else:
         return f"""
@@ -2379,7 +2575,9 @@ Produce 8-20 segments (15-35s each). Types:
   "wiki_image"         — Wikipedia image for company/product/person
   "text_card"          — headline, quote, timeline event
   "stat_card"          — big-number impact card
-  "chapter_card"       — section transition (max 3 total)
+  "chapter_card"       — section transition
+
+{_visual_rules(False)}
 
 Return ONLY a valid JSON array. Schema:
 {{
@@ -2393,9 +2591,8 @@ Return ONLY a valid JSON array. Schema:
 }}
 Rules:
 - upload_filename = exact filename or "".
-- pexels_query: 4-6 specific words tied to this exact topic.
+- pexels_query: 3-6 concrete words tied to this exact topic.
 - wiki_title: exact Wikipedia article title.
-- Mix: at least 40% pexels/upload, 2 stat_cards, 1 chapter_card.
 - Sum ≈ word_count / 130 * 60 seconds.
 """
 
@@ -2415,7 +2612,9 @@ SCRIPT: {script_text}
 
 Produce 3-6 segments, 5-12 seconds each.
 Types: "user_upload_video", "user_upload_image", "pexels_video", "pexels_image",
-       "text_card", "code_card" (max 1 code_card).
+       "wiki_image", "text_card", "code_card" (only when the script shows code).
+
+{_visual_rules(True)}
 
 Return ONLY a valid JSON array. Schema:
 {{
@@ -2427,7 +2626,7 @@ Return ONLY a valid JSON array. Schema:
   "chapter_num": 0, "chapter_title": "",
   "wiki_title": "", "code_snippet": "", "code_language": "", "note": ""
 }}
-Rules: upload_filename = exact filename or "". pexels_query 4-6 specific words. Sum 30-58s.
+Rules: upload_filename = exact filename or "". pexels_query 3-6 concrete words. Sum 30-58s.
 """
     else:
         return f"""
@@ -2452,7 +2651,9 @@ Produce 8-20 segments (15-35s each). Types:
   "text_card"          — definition, key term, takeaway
   "code_card"          — code snippet (only when script references code)
   "stat_card"          — big-number fact
-  "chapter_card"       — section transition (max 3 total)
+  "chapter_card"       — section transition
+
+{_visual_rules(False)}
 
 Return ONLY a valid JSON array. Schema:
 {{
@@ -2466,8 +2667,7 @@ Return ONLY a valid JSON array. Schema:
 }}
 Rules:
 - upload_filename = exact filename or "".
-- pexels_query: 4-6 specific words for this concept.
-- Mix: at least 30% upload/pexels, 2 text/stat cards, 1 chapter_card.
+- pexels_query: 3-6 concrete words for this concept.
 - Sum ≈ word_count / 130 * 60 seconds.
 """
 
@@ -2476,7 +2676,31 @@ Rules:
 # SHOT LIST GENERATOR
 # ─────────────────────────────────────────────────────────────────────────────
 
-def generate_shot_list(api_key: str, is_shorts: bool) -> list:
+def _meme_rules(is_shorts: bool, templates: list[dict]) -> str:
+    names = "\n".join(f"  - {m['name']}" for m in templates)
+    return f"""
+
+OPTIONAL EXTRA TYPE "meme_gif" (overrides the type list above only by adding to it):
+- Use it AT MOST {_meme_limit(is_shorts)} time(s), only where a joke or reaction truly fits
+  the line. Zero is fine. Never for deaths, disasters, crime or other serious subjects.
+- Set "meme_name" to one name copied EXACTLY from this list:
+{names}
+- Set "text_line1" to a caption of at most 8 words that ties the meme to the script.
+- duration_seconds 5-7."""
+
+
+def _limit_memes(shots: list, limit: int) -> list:
+    """Hold the meme cap whatever the model returned."""
+    seen = 0
+    for shot in shots:
+        if shot.get("type") == "meme_gif":
+            seen += 1
+            if seen > limit:
+                shot["type"] = "pexels_video"
+    return shots
+
+
+def generate_shot_list(api_key: str, is_shorts: bool, allow_memes: bool = False) -> list:
     mode           = st.session_state.get("mode_param", MODE_FILM)
     topic          = st.session_state.get("topic_param", "")
     matrix         = st.session_state.get("matrix_param", "")
@@ -2497,6 +2721,10 @@ def generate_shot_list(api_key: str, is_shorts: bool) -> list:
         prompt = _shot_prompt_edu(topic, matrix, script_outline,
                                   script_text, is_shorts, media_analysis)
 
+    templates = _meme_templates() if allow_memes else []
+    if templates:
+        prompt += _meme_rules(is_shorts, templates)
+
     genai.configure(api_key=api_key)
     model = genai.GenerativeModel(
         model_name=GEMINI_MODEL,
@@ -2506,7 +2734,8 @@ def generate_shot_list(api_key: str, is_shorts: bool) -> list:
         try:
             raw = model.generate_content(prompt).text
             raw = raw.replace("```json", "").replace("```", "").strip()
-            return json.loads(raw)
+            return _limit_memes(json.loads(raw),
+                                _meme_limit(is_shorts) if templates else 0)
         except Exception:
             time.sleep(delay)
     return []
@@ -2560,6 +2789,19 @@ def _resolve_clip(shot, mode,
     # Build lookup: filename → path from media_analysis
     upload_map = {m["filename"]: m["path"] for m in media_analysis}
 
+    orientation = "portrait" if is_shorts else "landscape"
+
+    # Narrower rephrasing tried before the broad topic query
+    note    = str(shot.get("note") or "").strip()
+    refined = f"{topic} {note}".strip()
+    if len(refined) > 50:
+        refined = refined[:51].rsplit(" ", 1)[0][:50]
+
+    def _slug(text, url):
+        # The URL hash stops two images for the same query overwriting each other
+        base = re.sub(r"[^a-z0-9]", "_", text.lower())[:40]
+        return f"{base}_{hashlib.md5(url.encode()).hexdigest()[:8]}"
+
     def _fetch_unique(url):
         if not url or url in used_urls:
             return None
@@ -2594,13 +2836,26 @@ def _resolve_clip(shot, mode,
             except Exception:
                 pass
 
+    # ── MEME GIF ─────────────────────────────────────────────────────────────
+    elif stype == "meme_gif":
+        path = _meme_video(shot.get("meme_name", ""),
+                           str(shot.get("text_line1") or ""), cw, ch)
+        if path:
+            try:
+                duration = max(float(shot.get("duration_seconds", 6)), 5.0)
+                clip     = _loop_video_clip(path, duration, cw, ch)
+                return clip, "Meme template: Imgflip", path, "video"
+            except Exception:
+                pass
+
     # ── PEXELS VIDEO ─────────────────────────────────────────────────────────
     elif stype == "pexels_video":
-        query       = shot.get("pexels_query") or topic
-        orientation = "portrait" if is_shorts else "landscape"
-        video_path  = _pexels_video_download(
-            query, pexels_key, PEXELS_CACHE_DIR, orientation)
-        if video_path:
+        query = shot.get("pexels_query") or topic
+        for q in dict.fromkeys([query, refined]):
+            video_path = _pexels_video_download(
+                q, pexels_key, PEXELS_CACHE_DIR, orientation, used_urls)
+            if not video_path:
+                continue
             try:
                 duration   = max(float(shot.get("duration_seconds", 12)), 5.0)
                 clip       = _loop_video_clip(video_path, duration, cw, ch)
@@ -2612,13 +2867,12 @@ def _resolve_clip(shot, mode,
 
     # ── PEXELS IMAGE ─────────────────────────────────────────────────────────
     elif stype == "pexels_image":
-        query       = shot.get("pexels_query") or topic
-        orientation = "portrait" if is_shorts else "landscape"
-        url         = _pexels_image_url(query, pexels_key, orientation)
-        arr         = _fetch_unique(url)
+        query = shot.get("pexels_query") or topic
+        url   = _pexels_image_url(query, pexels_key, orientation, used_urls)
+        arr   = _fetch_unique(url)
         if arr is not None:
-            slug       = re.sub(r"[^a-z0-9]", "_", query.lower())[:40]
-            media_path = _save_image_to_cache(arr, f"pexels_{slug}", PEXELS_CACHE_DIR)
+            media_path = _save_image_to_cache(
+                arr, f"pexels_{_slug(query, url)}", PEXELS_CACHE_DIR)
             media_kind = "image"
             clip_credit = "Photo: Pexels.com"
 
@@ -2636,8 +2890,8 @@ def _resolve_clip(shot, mode,
         url = _wiki_image_multi(queries)
         arr = _fetch_unique(url)
         if arr is not None:
-            slug       = re.sub(r"[^a-z0-9]", "_", (queries[0] or topic).lower())[:40]
-            media_path = _save_image_to_cache(arr, f"wiki_{slug}", IMAGES_CACHE_DIR)
+            media_path = _save_image_to_cache(
+                arr, f"wiki_{_slug(queries[0] or topic, url)}", IMAGES_CACHE_DIR)
             media_kind = "image"
             clip_credit = "Image: Wikipedia / Wikimedia Commons"
 
@@ -2645,11 +2899,11 @@ def _resolve_clip(shot, mode,
     elif stype in ("pexels_broll", "openverse_image"):
         query = (shot.get("pexels_query") or shot.get("image_query") or topic)
         if pexels_key:
-            url = _pexels_image_url(query, pexels_key)
+            url = _pexels_image_url(query, pexels_key, orientation, used_urls)
             arr = _fetch_unique(url)
             if arr is not None:
-                slug       = re.sub(r"[^a-z0-9]", "_", query.lower())[:40]
-                media_path = _save_image_to_cache(arr, f"pexels_{slug}", PEXELS_CACHE_DIR)
+                media_path = _save_image_to_cache(
+                    arr, f"pexels_{_slug(query, url)}", PEXELS_CACHE_DIR)
                 media_kind = "image"
                 clip_credit = "Photo: Pexels.com"
         if arr is None:
@@ -2657,8 +2911,8 @@ def _resolve_clip(shot, mode,
                 url = _openverse_image(query, page=page)
                 arr = _fetch_unique(url)
                 if arr is not None:
-                    slug       = re.sub(r"[^a-z0-9]", "_", query.lower())[:40]
-                    media_path = _save_image_to_cache(arr, f"openverse_{slug}", IMAGES_CACHE_DIR)
+                    media_path = _save_image_to_cache(
+                        arr, f"openverse_{_slug(query, url)}", IMAGES_CACHE_DIR)
                     media_kind = "image"
                     clip_credit = "Image: OpenVerse (CC licensed)"
                     break
@@ -2699,22 +2953,24 @@ def _resolve_clip(shot, mode,
 
     # ── FALLBACK CHAIN ───────────────────────────────────────────────────────
     if arr is None and not hasattr(arr, "duration"):
-        # 1. Pexels image on topic
+        # 1. Pexels image: refined query first, then the broad topic
         if pexels_key:
-            url = _pexels_image_url(topic, pexels_key)
-            arr = _fetch_unique(url)
-            if arr is not None:
-                slug       = re.sub(r"[^a-z0-9]", "_", topic.lower())[:40]
-                media_path = _save_image_to_cache(arr, f"pexels_fb_{slug}", PEXELS_CACHE_DIR)
-                media_kind = "image"
-                clip_credit = "Photo: Pexels.com"
+            for q in dict.fromkeys([refined, topic]):
+                url = _pexels_image_url(q, pexels_key, orientation, used_urls)
+                arr = _fetch_unique(url)
+                if arr is not None:
+                    media_path = _save_image_to_cache(
+                        arr, f"pexels_fb_{_slug(q, url)}", PEXELS_CACHE_DIR)
+                    media_kind = "image"
+                    clip_credit = "Photo: Pexels.com"
+                    break
         # 2. OpenVerse
         if arr is None:
             url = _openverse_image(topic + " cinematic")
             arr = _fetch_unique(url)
             if arr is not None:
-                slug       = re.sub(r"[^a-z0-9]", "_", topic.lower())[:40]
-                media_path = _save_image_to_cache(arr, f"ov_fb_{slug}", IMAGES_CACHE_DIR)
+                media_path = _save_image_to_cache(
+                    arr, f"ov_fb_{_slug(topic, url)}", IMAGES_CACHE_DIR)
                 media_kind = "image"
                 clip_credit = "Image: OpenVerse (CC licensed)"
         # 3. Wikipedia
@@ -2722,13 +2978,13 @@ def _resolve_clip(shot, mode,
             url = _wiki_image(topic)
             arr = _fetch_unique(url)
             if arr is not None:
-                slug       = re.sub(r"[^a-z0-9]", "_", topic.lower())[:40]
-                media_path = _save_image_to_cache(arr, f"wiki_fb_{slug}", IMAGES_CACHE_DIR)
+                media_path = _save_image_to_cache(
+                    arr, f"wiki_fb_{_slug(topic, url)}", IMAGES_CACHE_DIR)
                 media_kind = "image"
                 clip_credit = "Image: Wikipedia / Wikimedia Commons"
         # 4. Generated text card — always succeeds
         if arr is None:
-            arr        = make_text_card(shot.get("note", topic), mode=mode, cw=cw, ch=ch)
+            arr        = make_text_card(shot.get("note") or topic, mode=mode, cw=cw, ch=ch)
             slug       = f"card_fallback_{shot.get('segment_index', 0):03d}"
             media_path = _save_image_to_cache(arr, slug, CARDS_DIR)
             media_kind = "image"
@@ -2736,12 +2992,60 @@ def _resolve_clip(shot, mode,
 
     return arr, clip_credit, media_path, media_kind
 # ─────────────────────────────────────────────────────────────────────────────
+# VISUAL REVIEW  — choose each shot's picture before rendering
+# ─────────────────────────────────────────────────────────────────────────────
+# A "pick" is {path, kind, credit, thumb, is_fallback}. The assembly worker uses
+# an approved pick as it is, instead of searching again.
+
+def _thumbnail(frame: np.ndarray) -> np.ndarray:
+    img = Image.fromarray(frame.astype(np.uint8))
+    img.thumbnail((320, 320))
+    return np.array(img)
+
+
+def _pick_visual(shot, mode, used_urls, topic, cw, ch, is_shorts,
+                 pexels_key, media_analysis) -> dict:
+    visual, credit, path, kind = _resolve_clip(
+        shot, mode, used_urls, topic, cw, ch, is_shorts, pexels_key, media_analysis)
+    if hasattr(visual, "duration"):
+        frame = visual.get_frame(min(1.0, visual.duration / 2))
+        visual.source_clip.close()
+    else:
+        frame = visual
+    return {"path": path, "kind": kind, "credit": credit, "thumb": _thumbnail(frame),
+            "is_fallback": os.path.basename(path).startswith("card_fallback")}
+
+
+def _pick_from_upload(meta: dict, cw: int, ch: int) -> dict:
+    """Pick built from a file the user uploaded as a replacement."""
+    if meta["media_type"] == "video":
+        clip  = _loop_video_clip(meta["path"], 5.0, cw, ch)
+        frame = clip.get_frame(1.0)
+        clip.source_clip.close()
+    else:
+        frame = _fit_to_canvas(Image.open(meta["path"]).convert("RGB"), cw, ch)
+    return {"path": meta["path"], "kind": meta["media_type"], "credit": "",
+            "thumb": _thumbnail(frame), "is_fallback": False}
+
+
+def _load_pick(pick: dict, duration: float, cw: int, ch: int):
+    """Same return shape as _resolve_clip, for an approved pick."""
+    if pick["kind"] == "video":
+        visual = _loop_video_clip(pick["path"], duration, cw, ch)
+    else:
+        visual = _fit_to_canvas(Image.open(pick["path"]).convert("RGB"), cw, ch)
+    return visual, pick["credit"], pick["path"], pick["kind"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # BACKGROUND ASSEMBLY WORKER
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _assembly_worker(audio_path, shot_list, mode, topic,
                      output_path, is_shorts, credit_override, pexels_key,
-                     media_analysis):
+                     media_analysis, picks=None):
+    sources = []    # VideoFileClips to close once rendering is over
+    audio   = None
     try:
         cw, ch = _canvas(is_shorts)
 
@@ -2754,8 +3058,24 @@ def _assembly_worker(audio_path, shot_list, mode, topic,
         used_urls   = set()
         clips       = []
         clip_credits = []
-        clip_starts  = []
-        running_time = 0.0
+        active_source = [None]   # source of the video clip being rendered
+
+        def _with_credit(clip, auto_credit):
+            # User override wins globally; "" for user uploads and generated cards
+            text = credit_override or auto_credit
+            if not text:
+                return clip
+            return clip.fl_image(
+                lambda f: _add_credit_overlay(f, text, is_shorts, cw, ch))
+
+        def _release_previous(clip, source):
+            # Keeps only the on-screen video's FFmpeg process running
+            def _frame(get_frame, t):
+                if active_source[0] is not source:
+                    _suspend_reader(active_source[0])
+                    active_source[0] = source
+                return get_frame(t)
+            return clip.fl(_frame)
 
         manifest = []   # populated per clip; written to disk after render
 
@@ -2769,20 +3089,27 @@ def _assembly_worker(audio_path, shot_list, mode, topic,
             zoom_in  = (i % 2 == 0)
 
             # SudoVid Update: Removed trailer_path, trailer_segs, trailer_idx
-            visual, auto_credit, m_path, m_kind = _resolve_clip(
-                shot, mode,
-                used_urls, topic,
-                cw, ch, is_shorts,
-                pexels_key, media_analysis,
-            )
+            pick = picks[i] if picks and i < len(picks) else None
+            if pick and os.path.exists(pick["path"]):
+                visual, auto_credit, m_path, m_kind = _load_pick(pick, duration, cw, ch)
+            else:
+                visual, auto_credit, m_path, m_kind = _resolve_clip(
+                    shot, mode,
+                    used_urls, topic,
+                    cw, ch, is_shorts,
+                    pexels_key, media_analysis,
+                )
 
             # visual is either an ndarray (still) or a MoviePy clip
+            source = getattr(visual, "source_clip", None)
             if hasattr(visual, "duration"):
                 clip = visual.set_duration(min(visual.duration, duration))
             else:
                 clip = _zoom_clip(visual, duration, zoom_in)
+            if source is not None:
+                sources.append(source)
+            clip = _release_previous(clip, source)
 
-            clip_starts.append(running_time)
             clip_credits.append(auto_credit)
             manifest.append({
                 "index":        i,
@@ -2794,12 +3121,20 @@ def _assembly_worker(audio_path, shot_list, mode, topic,
                 "label":        shot.get("note") or shot.get("upload_filename")
                                 or shot.get("pexels_query") or shot.get("text_line1", ""),
             })
-            running_time += duration
             clips.append(clip)
+
+        # ── Per-clip credit overlay ───────────────────────────────────────────
+        _write_progress(80, "Adding per-clip credit overlay…")
+        credited = []
+        for clip, auto_credit in zip(clips, clip_credits):
+            credited.append(_with_credit(clip, auto_credit))
+            # Wrapping reads frame 0, which restarts the source's FFmpeg process
+            for s in sources:
+                _suspend_reader(s)
 
         # ── Stitch ────────────────────────────────────────────────────────────
         _write_progress(82, "Stitching clips…")
-        video = concatenate_videoclips(clips, method="compose")
+        video = concatenate_videoclips(credited, method="compose")
 
         # ── Audio ─────────────────────────────────────────────────────────────
         _write_progress(87, "Attaching voiceover…")
@@ -2807,31 +3142,13 @@ def _assembly_worker(audio_path, shot_list, mode, topic,
 
         if video.duration < audio.duration:
             extra      = audio.duration - video.duration + clips[-1].duration
+            # Take the frame before the credit is drawn, so it isn't drawn twice
             last_frame = clips[-1].get_frame(0)
             filler     = _zoom_clip(last_frame, extra, zoom_in=False)
-            clips[-1]  = filler
-            video      = concatenate_videoclips(clips, method="compose")
+            credited[-1] = _with_credit(filler, clip_credits[-1])
+            video      = concatenate_videoclips(credited, method="compose")
 
-        _assembled = video.subclip(0, audio.duration).set_audio(audio)
-
-        # ── Credit overlay ────────────────────────────────────────────────────
-        _write_progress(91, "Adding per-clip credit overlay…")
-
-        def _credit_at(t):
-            # User override wins globally
-            if credit_override:
-                return credit_override
-            # Otherwise use per-clip auto credit
-            idx = bisect.bisect_right(clip_starts, t) - 1
-            idx = max(0, min(idx, len(clip_credits) - 1))
-            return clip_credits[idx]   # "" for user uploads and generated cards
-
-        def _overlay_frame(t):
-            f = _assembled.get_frame(t)
-            return _add_credit_overlay(f, _credit_at(t), is_shorts, cw, ch)
-
-        final = VideoClip(_overlay_frame, duration=_assembled.duration).set_audio(
-            _assembled.audio)
+        final = video.subclip(0, audio.duration).set_audio(audio)
 
         # ── Render ────────────────────────────────────────────────────────────
         _write_progress(93, "Rendering MP4 (this takes ~60s)…")
@@ -2862,6 +3179,12 @@ def _assembly_worker(audio_path, shot_list, mode, topic,
 
     except Exception as e:
         _write_progress(0, "", done=True, error=str(e))
+
+    finally:
+        for s in sources:
+            s.close()
+        if audio is not None:
+            audio.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3282,7 +3605,8 @@ def generate_fcpxml(manifest_path: str, topic: str) -> str | None:
 def _cleanup_temp():
     """Remove ephemeral cache dirs and manifest. Called on Reset All Steps."""
     import shutil
-    for d in (KEYFRAME_DIR, PEXELS_CACHE_DIR, IMAGES_CACHE_DIR, CARDS_DIR):
+    for d in (KEYFRAME_DIR, PEXELS_CACHE_DIR, IMAGES_CACHE_DIR, CARDS_DIR,
+              MEME_CACHE_DIR):
         try:
             shutil.rmtree(d, ignore_errors=True)
             os.makedirs(d, exist_ok=True)
@@ -3793,6 +4117,147 @@ if "final_script_text" not in st.session_state:
         _locked_gate([("Save Parameters (Tab 1)",  "topic_param" in st.session_state), ("Generate Script (Tab 2)",  False)])
         st.stop()
         
+SOURCE_LABELS = {
+    "pexels_video": "Pexels video",
+    "pexels_image": "Pexels photo",
+    "wiki_image":   "Wikipedia image",
+    "meme_gif":     "Meme GIF",
+    "text_card":    "Text card",
+}
+
+
+def _clear_review():
+    for k in ("visual_picks", "review_used_urls", "review_shorts"):
+        st.session_state.pop(k, None)
+    # New widget keys, so old search words and uploads don't carry over
+    st.session_state["review_round"] = st.session_state.get("review_round", 0) + 1
+
+
+def _review_picks(is_shorts: bool) -> list | None:
+    """Approved picks, unless the video format changed since they were made."""
+    if st.session_state.get("review_shorts") != is_shorts:
+        return None
+    picks = st.session_state.get("visual_picks")
+    return list(picks) if picks else None
+
+
+def _render_review(shots, mode, topic, is_shorts, pexels_key, media_analysis, allow_memes):
+    st.markdown("**🖼️ Review visuals** (optional)")
+    cw, ch = _canvas(is_shorts)
+    picks  = _review_picks(is_shorts)
+
+    if not picks or len(picks) != len(shots):
+        st.caption("See and change every shot's picture before rendering. "
+                   "If you skip this, visuals are chosen during assembly.")
+        if st.button("🔍 Find visuals", key="btn_find_visuals"):
+            used, found = set(), []
+            bar = st.progress(0.0)
+            for i, shot in enumerate(shots):
+                try:
+                    found.append(_pick_visual(shot, mode, used, topic, cw, ch,
+                                              is_shorts, pexels_key, media_analysis))
+                except Exception:
+                    found.append(None)
+                bar.progress((i + 1) / len(shots))
+            st.session_state["visual_picks"]     = found
+            st.session_state["review_used_urls"] = used
+            st.session_state["review_shorts"]    = is_shorts
+            st.rerun()
+        return
+
+    st.caption("Video assembly will use exactly these. Scroll to check them all.")
+    picks = st.session_state["visual_picks"]
+    used  = st.session_state.setdefault("review_used_urls", set())
+    rnd   = st.session_state.get("review_round", 0)
+    templates = [m["name"] for m in _meme_templates()] if allow_memes else []
+
+    with st.container(height=620):
+        for i, shot in enumerate(shots):
+            pick = picks[i]
+            col_img, col_edit = st.columns([2, 3])
+            with col_img:
+                if pick:
+                    st.image(pick["thumb"], width=150 if is_shorts else 260)
+                    if pick["is_fallback"]:
+                        st.caption("⚠️ Nothing found, so this is a plain text card.")
+                else:
+                    st.caption("⚠️ No preview. This shot will be searched during assembly.")
+
+            with col_edit:
+                current = shot.get("type", "text_card")
+                st.markdown(f"**Shot {i + 1}** · {shot.get('duration_seconds', '?')}s · "
+                            f"{shot.get('note', '')}")
+                options = ["pexels_video", "pexels_image", "wiki_image", "text_card"]
+                if templates:
+                    options.insert(3, "meme_gif")
+                if current not in options:
+                    options.insert(0, current)
+                source = st.selectbox(
+                    "Source", options, index=options.index(current),
+                    format_func=lambda s: SOURCE_LABELS.get(s, s.replace("_", " ")),
+                    key=f"rv_src_{rnd}_{i}")
+
+                changes = {"type": source}
+                if source == "meme_gif" and templates:
+                    name = shot.get("meme_name", "")
+                    changes["meme_name"] = st.selectbox(
+                        "Meme", templates,
+                        index=templates.index(name) if name in templates else 0,
+                        key=f"rv_meme_{rnd}_{i}")
+                    changes["text_line1"] = st.text_input(
+                        "Caption", value=shot.get("text_line1", ""),
+                        key=f"rv_cap_{rnd}_{i}")
+                elif source in ("pexels_video", "pexels_image"):
+                    changes["pexels_query"] = st.text_input(
+                        "Search words", value=shot.get("pexels_query", ""),
+                        key=f"rv_q_{rnd}_{i}")
+                elif source == "wiki_image":
+                    changes["wiki_title"] = st.text_input(
+                        "Wikipedia article title", value=shot.get("wiki_title", ""),
+                        key=f"rv_wiki_{rnd}_{i}")
+                elif source == "text_card":
+                    changes["text_line1"] = st.text_input(
+                        "Card text", value=shot.get("text_line1", ""),
+                        key=f"rv_card_{rnd}_{i}")
+
+                if st.button("🔁 Update picture / find another", key=f"rv_go_{rnd}_{i}"):
+                    new_shot = {**shot, **changes}
+                    try:
+                        with st.spinner("Searching…"):
+                            new = _pick_visual(new_shot, mode, used, topic, cw, ch,
+                                               is_shorts, pexels_key, media_analysis)
+                    except Exception as e:
+                        new = None
+                        st.error(f"Could not load that: {e}")
+                    if new and new["is_fallback"] and pick and not pick["is_fallback"]:
+                        st.warning("No other result found. Try different search words.")
+                    elif new:
+                        shot.update(changes)
+                        picks[i] = new
+                        st.rerun()
+
+                upload = st.file_uploader(
+                    "Or use your own file", type=ALLOWED_IMAGE_TYPES + ALLOWED_VIDEO_TYPES,
+                    key=f"rv_up_{rnd}_{i}")
+                seen_key = f"rv_seen_{rnd}_{i}"
+                # The uploader keeps its file across reruns, so apply each file once
+                if upload and st.session_state.get(seen_key) != upload.file_id:
+                    st.session_state[seen_key] = upload.file_id
+                    ext   = upload.name.rsplit(".", 1)[-1].lower()
+                    mtype = "video" if ext in ALLOWED_VIDEO_TYPES else "image"
+                    meta  = _save_upload(upload, mtype)
+                    if meta:
+                        try:
+                            picks[i] = _pick_from_upload(meta, cw, ch)
+                        except Exception as e:
+                            st.error(f"Could not read that file: {e}")
+                        else:
+                            shot.update({"type": f"user_upload_{mtype}",
+                                         "upload_filename": meta["filename"]})
+                            st.rerun()
+            st.divider()
+
+
 VOICES = [
     ("en-US-ChristopherNeural", "Christopher", "Deep / Professional", "M"),
     ("en-US-GuyNeural",         "Guy",         "Natural / Conversational", "M"),
@@ -3954,9 +4419,19 @@ with tab4:
         st.warning("⚠️ Pre-flight checks failed. Complete Tabs 1-3 first.")
         st.stop()
 
+    allow_memes = st.checkbox(
+        f"😂 Allow meme GIFs (at most {_meme_limit(is_shorts)} per video)", key="memes_on")
+    if allow_memes:
+        st.caption("Templates come from Imgflip and many are taken from films and TV. "
+                   "Using them is your copyright responsibility.")
+        if not _meme_templates():
+            st.warning("The meme list could not be loaded, so no memes will be added.")
+
     if st.button("🎬 Generate Shot List"):
         with st.spinner("Gemini is planning your shot list…"):
-            st.session_state["shot_list"] = generate_shot_list(api_key, is_shorts=is_shorts)
+            st.session_state["shot_list"] = generate_shot_list(
+                api_key, is_shorts=is_shorts, allow_memes=allow_memes)
+        _clear_review()
 
     if "shot_list" in st.session_state:
         sl = st.session_state["shot_list"]
@@ -3965,6 +4440,10 @@ with tab4:
         with st.expander("📋 View Shot List", expanded=False):
             for s in sl:
                 st.markdown(f"`{s.get('segment_index', 0):02d}` **{s.get('type','')}** — {s.get('duration_seconds','?')}s")
+
+        if not st.session_state.get("assembly_running"):
+            _render_review(sl, mode, topic_val, is_shorts, pexels_key,
+                           st.session_state.get("media_analysis", []), allow_memes)
 
         st.markdown("---")
         output_path = os.path.join(TMP_ROOT, "sa_output_video.mp4")
@@ -3985,6 +4464,7 @@ with tab4:
                         topic=topic_val, output_path=output_path, is_shorts=is_shorts,
                         credit_override=credit_override, pexels_key=pexels_key,
                         media_analysis=st.session_state.get("media_analysis", []),
+                        picks=_review_picks(is_shorts),
                     ),
                     daemon=True,
                 )
@@ -4044,6 +4524,7 @@ with tab4:
             if st.button("🔄 Reset & Assemble Again"):
                 for k in ("shot_list", "assembly_running", "assembly_done", "kdenlive_zip", "fcpxml_str"):
                     st.session_state.pop(k, None)
+                _clear_review()
                 st.rerun()
 
 # ─────────────────────────────────────────────────────────────────────────────
