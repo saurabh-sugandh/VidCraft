@@ -1,7 +1,7 @@
-# 🎬 SudoVid
+# 🎬 VidCraft
 ### AI-Powered Script, Voice & Video Engine
 
-SudoVid is a Streamlit application that takes your raw idea or rough notes and turns them into a fully produced YouTube-ready video — complete with a researched script, professional voiceover, and an assembled MP4 built from official trailer clips, TMDB stills, Pexels B-roll, Wikipedia images, and auto-generated graphic cards.
+VidCraft is a Streamlit application that takes your raw idea or rough notes and turns them into a fully produced YouTube-ready video — complete with a researched script, professional voiceover, and an assembled MP4 built from official trailer clips, TMDB stills, Pexels B-roll, Wikipedia images, and auto-generated graphic cards.
 
 It supports three content modes and two output formats:
 - 🎬 **Film & Series Analysis** — movie/series reviews and commentary
@@ -43,8 +43,8 @@ It supports three content modes and two output formats:
 ## Installation
 
 ```bash
-git clone https://github.com/your-username/sudovid.git
-cd sudovid
+git clone https://github.com/your-username/VidCraft.git
+cd VidCraft
 
 pip install -r requirements.txt
 
@@ -137,7 +137,7 @@ Define everything about your video before any AI work begins.
 
 **Tab: `2. Ground Research`**
 
-SudoVid sends your topic and angle to Gemini with Google Search enabled. It looks for facts, dates, quotes, and data that strengthen your specific angle — not a generic Wikipedia summary.
+VidCraft sends your topic and angle to Gemini with Google Search enabled. It looks for facts, dates, quotes, and data that strengthen your specific angle — not a generic Wikipedia summary.
 
 1. Click **🔍 Execute Targeted Background Research**
 2. Wait 15–30 seconds
@@ -215,7 +215,7 @@ Set your **Credit Text** — defaults to `"Courtesy: {your topic}"`. This is ove
 
 **1. Pre-fetch Trailer** *(Film mode only — optional but strongly recommended)*
 
-Click **🎞️ Pre-fetch Trailer** to search YouTube for the official trailer using `yt-dlp` and download it at 720p. SudoVid extracts 4–8 evenly-spaced segments automatically, skipping the studio logo at the start and the release date slate at the end. The download is cached so re-runs are instant.
+Click **🎞️ Pre-fetch Trailer** to search YouTube for the official trailer using `yt-dlp` and download it at 720p. VidCraft extracts 4–8 evenly-spaced segments automatically, skipping the studio logo at the start and the release date slate at the end. The download is cached so re-runs are instant.
 
 If the trailer download fails or is skipped, the shot list falls back to TMDB stills and Pexels B-roll automatically.
 
@@ -273,7 +273,7 @@ No TMDB. Pexels B-roll anchored to the specific concept. Code cards (dark VS Cod
 | `code_card` | VS Code-style code panel | — | — | ✅ |
 | `chapter_card` | Act/section transition | ✅ | ✅ | ✅ |
 
-If any image fetch fails, SudoVid falls back automatically: first a fresh Pexels search on the topic, then any unused TMDB backdrop, then a generated text card. The video always completes.
+If any image fetch fails, VidCraft falls back automatically: first a fresh Pexels search on the topic, then any unused TMDB backdrop, then a generated text card. The video always completes.
 
 All still clips use a gentle Ken Burns zoom effect (alternating in/out) so the video never feels static.
 
@@ -309,7 +309,7 @@ The overlay is composited as a final pass over the entire assembled video — it
 ## File Structure
 
 ```
-sudovid/
+VidCraft/
 ├── app.py              # Full application — all logic in one file
 ├── requirements.txt    # Python dependencies
 ├── packages.txt        # System packages for Streamlit Cloud (ffmpeg)
